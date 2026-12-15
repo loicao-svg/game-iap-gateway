@@ -1,0 +1,23 @@
+### 1. Kiểm tra trạng thái server
+GET http://localhost:3000/health
+
+### 2. Test lớp kiểm tra dữ liệu đầu vào (thiếu purchaseToken -> phải báo lỗi 400)
+POST http://localhost:3000/api/v1/purchases/google/verify
+Content-Type: application/json
+
+{
+  "type": "PRODUCT",
+  "productId": "gem_100"
+}
+
+### 3. Test kết nối sang Google Play API
+POST http://localhost:3000/api/v1/purchases/google/verify
+Content-Type: application/json
+
+{
+  "type": "PRODUCT",
+  "packageName": "com.panthera.yourgame",
+  "productId": "gem_100",
+  "purchaseToken": "dummy_token_test_connection",
+  "isConsumable": true
+}
