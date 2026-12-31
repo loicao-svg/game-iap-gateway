@@ -1,6 +1,10 @@
 node_modules/
 dist/
 .env
-service-account.json
+.env.*
+!.env.example
+.mock-vault.json
+service*.json
+gateway-secret-accessor.json
+*.pem
 .idea/
-*.log

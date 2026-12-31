@@ -1,38 +1,41 @@
 import mongoose, { Schema, Document } from 'mongoose';
 
 export interface IPurchase extends Document {
+  projectId: string;
   userId: string;
-  orderId: string | null;
-  purchaseToken: string;
   packageName: string;
-  productId: string | null;
+  productId: string;
+  purchaseToken: string;
+  orderId?: string;
   type: 'PRODUCT' | 'SUBSCRIPTION';
   state: string;
   valid: boolean;
   acknowledged: boolean;
   consumed: boolean;
-  expiryTime: Date | null;
+  expiryTime?: number;
   createdAt: Date;
-  updatedAt: Date;
 }
 
-const purchaseSchema = new Schema<IPurchase>(
+const PurchaseSchema = new Schema<IPurchase>(
   {
+    projectId: { type: String, required: true, index: true },
     userId: { type: String, required: true, index: true },
-    orderId: { type: String, unique: true, sparse: true, default: null },
-    purchaseToken: { type: String, required: true, unique: true },
     packageName: { type: String, required: true },
-    productId: { type: String, default: null },
+    productId: { type: String, required: true },
+    purchaseToken: { type: String, required: true },
+    orderId: { type: String },
     type: { type: String, enum: ['PRODUCT', 'SUBSCRIPTION'], required: true },
     state: { type: String, required: true },
     valid: { type: Boolean, required: true },
     acknowledged: { type: Boolean, default: false },
     consumed: { type: Boolean, default: false },
-    expiryTime: { type: Date, default: null },
+    expiryTime: { type: Number },
   },
-  {
-    timestamps: true,
-  }
+  { timestamps: true }
 );
 
-export const PurchaseModel = mongoose.model<IPurchase>('Purchase', purchaseSchema, 'iap_gateway_purchases');
+// Chống trùng hóa đơn theo từng game & tối ưu truy vấn lịch sử
+PurchaseSchema.index({ projectId: 1, purchaseToken: 1 }, { unique: true });
+PurchaseSchema.index({ projectId: 1, userId: 1, createdAt: -1 });
+
+export const PurchaseModel = mongoose.model<IPurchase>('Purchase', PurchaseSchema);

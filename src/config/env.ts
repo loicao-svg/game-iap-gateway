@@ -1,17 +1,18 @@
-import dotenv from 'dotenv';
+import 'dotenv/config';
 import { z } from 'zod';
 
-dotenv.config();
-
 const envSchema = z.object({
-  PORT: z.coerce.number().default(3000),
-  GOOGLE_KEY_FILE: z.string().min(1, 'Thiếu GOOGLE_KEY_FILE trong .env'),
-  DEFAULT_PACKAGE_NAME: z.string().min(1, 'Thiếu DEFAULT_PACKAGE_NAME trong .env'),
-  MONGODB_URI: z.string().min(1, 'Thiếu MONGODB_URI trong .env'),
-  MOCK_GOOGLE_VERIFY: z
-      .string()
-      .optional()
-      .transform((val) => val === 'true'),
+  PORT: z.string().default('3000'),
+  MONGODB_URI: z.string().min(1, 'Thiếu MONGODB_URI'),
+  ADMIN_API_SECRET: z.string().min(1, 'Thiếu ADMIN_API_SECRET'),
+
+  // Chế độ Mock khi chạy local
+  MOCK_SECRET_MANAGER: z.string().optional().default('false'),
+  MOCK_GOOGLE_VERIFY: z.string().optional().default('false'),
+
+  // Chỉ cần khi tắt MOCK_SECRET_MANAGER để nối GCP thật
+  GCP_PROJECT_ID: z.string().optional(),
+  GOOGLE_APPLICATION_CREDENTIALS: z.string().optional(),
 });
 
 export const env = envSchema.parse(process.env);

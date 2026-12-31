@@ -1,25 +1,28 @@
 import express from 'express';
 import { env } from './config/env';
 import { connectDatabase } from './config/database';
-import { GooglePlayService } from './services/googlePlay.service';
-import { createPurchaseRouter } from './routes/purchase.route';
+import purchaseRoutes from './routes/purchase.route';
+import projectRoutes from './routes/project.route';
 
 async function bootstrap() {
   await connectDatabase();
 
-const app = express();
-app.use(express.json());
+  const app = express();
+  app.use(express.json());
 
-const googlePlayService = new GooglePlayService(env.GOOGLE_KEY_FILE);
+  app.get('/health', (_req, res) => {
+    res.json({ status: 'ok', service: 'game-iap-gateway', database: 'connected' });
+  });
 
-app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'game-iap-gateway', database: 'connected' });
-});
+  app.use('/api/v1/purchases', purchaseRoutes);
+  app.use('/api/v1/projects', projectRoutes);
 
-app.use('/api/v1/purchases', createPurchaseRouter(googlePlayService));
-
-app.listen(env.PORT, () => {
-  console.log(`Server đang chạy tại http://localhost:${env.PORT}`);
-});
+  app.listen(Number(env.PORT), () => {
+    console.log(`Server đang chạy tại http://localhost:${env.PORT}`);
+  });
 }
- bootstrap();
+
+bootstrap().catch((err) => {
+  console.error('Lỗi khởi động server:', err);
+  process.exit(1);
+});

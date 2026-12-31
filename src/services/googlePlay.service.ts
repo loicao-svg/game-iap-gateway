@@ -1,144 +1,197 @@
 import { google, androidpublisher_v3 } from 'googleapis';
+import { GoogleServiceAccountCredentials } from './secretManager.service';
 
-export interface VerifyProductParams {
-  packageName: string;
-  productId: string;
-  purchaseToken: string;
-  isConsumable: boolean;
-}
-
-export interface VerifySubscriptionParams {
-  packageName: string;
-  purchaseToken: string;
-}
-
-export interface VerificationResponse {
+export interface VerificationResult {
   valid: boolean;
-  type: 'PRODUCT' | 'SUBSCRIPTION';
-  orderId: string | null;
-  productId: string | null;
   state: string;
+  orderId?: string;
+  productId: string;
   acknowledged: boolean;
   consumed: boolean;
-  expiryTime?: string | null;
+  expiryTime?: number;
 }
 
 export class GooglePlayService {
-  private readonly publisher: androidpublisher_v3.Androidpublisher;
+  // Tạo client ngắn hạn chỉ dùng cho 1 request, xong request tự giải phóng
+  private createClient(credentials: GoogleServiceAccountCredentials): androidpublisher_v3.Androidpublisher {
+    const normalizedCredentials: GoogleServiceAccountCredentials = {
+      ...credentials,
+      // Phòng trường hợp JSON thật bị escape "\\n" thay vì xuống dòng "\n"
+      private_key: credentials.private_key.replace(/\\n/g, '\n'),
+    };
 
-  constructor(keyFilePath: string) {
     const auth = new google.auth.GoogleAuth({
-      keyFile: keyFilePath,
+      credentials: normalizedCredentials,
       scopes: ['https://www.googleapis.com/auth/androidpublisher'],
     });
-
-    this.publisher = google.androidpublisher({
-      version: 'v3',
-      auth,
-    });
+    return google.androidpublisher({ version: 'v3', auth });
   }
 
-  async verifyProduct(params: VerifyProductParams): Promise<VerificationResponse> {
-    const { packageName, productId, purchaseToken, isConsumable } = params;
+  async verifyAndFinalizeProduct(params: {
+    credentials: GoogleServiceAccountCredentials;
+    packageName: string;
+    productId: string;
+    purchaseToken: string;
+    isConsumable: boolean;
+  }): Promise<VerificationResult> {
+    // Thoát sớm ở chế độ Mock — không parse MOCK_KEY hay gọi Google Play thật
+    if (process.env.MOCK_GOOGLE_VERIFY?.trim() === 'true') {
+      if (params.purchaseToken.startsWith('invalid')) {
+        return {
+          valid: false,
+          state: 'CANCELED',
+          productId: params.productId,
+          acknowledged: false,
+          consumed: false,
+        };
+      }
+      return {
+        valid: true,
+        state: 'PURCHASED',
+        orderId: `GPA.MOCK-${Date.now()}`,
+        productId: params.productId,
+        acknowledged: true,
+        consumed: params.isConsumable,
+      };
+    }
 
-    const { data } = await this.publisher.purchases.products.get({
-      packageName,
-      productId,
-      token: purchaseToken,
+    const client = this.createClient(params.credentials);
+
+    // Bước 6 & 7: Hỏi Google Play kiểm tra hóa đơn
+    const res = await client.purchases.products.get({
+      packageName: params.packageName,
+      productId: params.productId,
+      token: params.purchaseToken,
     });
 
-    // purchaseState: 0 = Đã thanh toán, 1 = Hủy, 2 = Đang chờ
+    const data = res.data;
     const isPurchased = data.purchaseState === 0;
-    let isAcknowledged = data.acknowledgementState === 1;
-    let isConsumed = data.consumptionState === 1;
 
     if (!isPurchased) {
       return {
         valid: false,
-        type: 'PRODUCT',
-        orderId: data.orderId ?? null,
-        productId,
         state: data.purchaseState === 2 ? 'PENDING' : 'CANCELED',
-        acknowledged: isAcknowledged,
-        consumed: isConsumed,
+        orderId: data.orderId ?? undefined,
+        productId: params.productId,
+        acknowledged: data.acknowledgementState === 1,
+        consumed: data.consumptionState === 1,
       };
     }
 
-    if (isConsumable && !isConsumed) {
-      await this.publisher.purchases.products.consume({
-        packageName,
-        productId,
-        token: purchaseToken,
+    let acknowledged = data.acknowledgementState === 1;
+    let consumed = data.consumptionState === 1;
+
+    // Bước 8: Chốt đơn với Google (consume hoặc acknowledge)
+    if (params.isConsumable && !consumed) {
+      await client.purchases.products.consume({
+        packageName: params.packageName,
+        productId: params.productId,
+        token: params.purchaseToken,
       });
-      isConsumed = true;
-      isAcknowledged = true;
-    } else if (!isConsumable && !isAcknowledged) {
-      await this.publisher.purchases.products.acknowledge({
-        packageName,
-        productId,
-        token: purchaseToken,
+      consumed = true;
+      acknowledged = true;
+    } else if (!params.isConsumable && !acknowledged) {
+      await client.purchases.products.acknowledge({
+        packageName: params.packageName,
+        productId: params.productId,
+        token: params.purchaseToken,
       });
-      isAcknowledged = true;
+      acknowledged = true;
     }
 
     return {
       valid: true,
-      type: 'PRODUCT',
-      orderId: data.orderId ?? null,
-      productId,
       state: 'PURCHASED',
-      acknowledged: isAcknowledged,
-      consumed: isConsumed,
+      orderId: data.orderId ?? undefined,
+      productId: params.productId,
+      acknowledged,
+      consumed,
     };
   }
 
-  async verifySubscription(
-    params: VerifySubscriptionParams
-  ): Promise<VerificationResponse> {
-    const { packageName, purchaseToken } = params;
+  async verifyAndFinalizeSubscription(params: {
+    credentials: GoogleServiceAccountCredentials;
+    packageName: string;
+    productId: string;
+    purchaseToken: string;
+  }): Promise<VerificationResult> {
+    // Thoát sớm ở chế độ Mock — không parse MOCK_KEY hay gọi Google Play thật
+    if (process.env.MOCK_GOOGLE_VERIFY?.trim() === 'true') {
+      if (params.purchaseToken.startsWith('invalid')) {
+        return {
+          valid: false,
+          state: 'SUBSCRIPTION_STATE_EXPIRED',
+          productId: params.productId,
+          acknowledged: false,
+          consumed: false,
+          expiryTime: Date.now() - 10000,
+        };
+      }
+      return {
+        valid: true,
+        state: 'SUBSCRIPTION_STATE_ACTIVE',
+        orderId: `GPA.MOCK-SUB-${Date.now()}`,
+        productId: params.productId,
+        acknowledged: true,
+        consumed: false,
+        expiryTime: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      };
+    }
 
-    const { data } = await this.publisher.purchases.subscriptionsv2.get({
-      packageName,
-      token: purchaseToken,
+    const client = this.createClient(params.credentials);
+
+    // Bước 6 & 7: Hỏi Google Play kiểm tra gói đăng ký
+    const res = await client.purchases.subscriptionsv2.get({
+      packageName: params.packageName,
+      token: params.purchaseToken,
     });
 
+    const data = res.data;
     const lineItem = data.lineItems?.[0];
-    const productId = lineItem?.productId ?? null;
-    const expiryTime = lineItem?.expiryTime ?? null;
-    const state = data.subscriptionState ?? 'SUBSCRIPTION_STATE_UNSPECIFIED';
+    const resolvedProductId = lineItem?.productId || params.productId;
+    const expiryTime = lineItem?.expiryTime ? new Date(lineItem.expiryTime).getTime() : 0;
+    const state = data.subscriptionState || 'SUBSCRIPTION_STATE_UNSPECIFIED';
 
-    const activeStates = [
+    const validStates = [
       'SUBSCRIPTION_STATE_ACTIVE',
       'SUBSCRIPTION_STATE_IN_GRACE_PERIOD',
       'SUBSCRIPTION_STATE_CANCELED',
     ];
+    const isValid = validStates.includes(state) && expiryTime > Date.now();
+    let acknowledged = data.acknowledgementState === 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED';
 
-    const isNotExpired = expiryTime
-      ? new Date(expiryTime).getTime() > Date.now()
-      : false;
+    if (!isValid) {
+      return {
+        valid: false,
+        state,
+        orderId: data.latestOrderId ?? undefined,
+        productId: resolvedProductId,
+        acknowledged,
+        consumed: false,
+        expiryTime,
+      };
+    }
 
-    const isValid = activeStates.includes(state) && isNotExpired;
-    let isAcknowledged =
-      data.acknowledgementState === 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED';
-
-    if (isValid && !isAcknowledged && productId) {
-      await this.publisher.purchases.subscriptions.acknowledge({
-        packageName,
-        subscriptionId: productId,
-        token: purchaseToken,
+    // Bước 8: Chốt đơn acknowledge cho gói đăng ký
+    if (!acknowledged && resolvedProductId) {
+      await client.purchases.subscriptions.acknowledge({
+        packageName: params.packageName,
+        subscriptionId: resolvedProductId,
+        token: params.purchaseToken,
       });
-      isAcknowledged = true;
+      acknowledged = true;
     }
 
     return {
-      valid: isValid,
-      type: 'SUBSCRIPTION',
-      orderId: data.latestOrderId ?? null,
-      productId,
+      valid: true,
       state,
-      acknowledged: isAcknowledged,
+      orderId: data.latestOrderId ?? undefined,
+      productId: resolvedProductId,
+      acknowledged,
       consumed: false,
       expiryTime,
     };
   }
 }
+
+export const googlePlayService = new GooglePlayService();

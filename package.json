@@ -10,6 +10,7 @@
     "test": "jest"
   },
   "dependencies": {
+    "@google-cloud/secret-manager": "^8.1.1",
     "dotenv": "^16.6.1",
     "express": "^4.22.3",
     "googleapis": "^144.0.0",
