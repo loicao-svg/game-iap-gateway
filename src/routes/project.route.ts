@@ -21,22 +21,68 @@ const serviceAccountSchema = z
   })
   .passthrough();
 
-const createProjectSchema = z.object({
-  projectId: z.string().min(2),
-  name: z.string().min(1),
-  packageName: z.string().min(1),
-  serviceAccountJson: serviceAccountSchema,
-  products: z.array(productSchema).default([]),
+const appleCredentialsSchema = z.object({
+  issuerId: z.string().min(1),
+  keyId: z.string().min(1),
+  privateKey: z.string().min(1),
 });
 
-// 1. Thêm dự án mới
+const createProjectSchema = z
+  .object({
+    projectId: z.string().min(2),
+    name: z.string().min(1),
+    // Google (tùy chọn)
+    packageName: z.string().min(1).optional(),
+    serviceAccountJson: serviceAccountSchema.optional(),
+    // Apple (tùy chọn)
+    bundleId: z.string().min(1).optional(),
+    appleCredentials: appleCredentialsSchema.optional(),
+    appleEnvironment: z.enum(['PRODUCTION', 'SANDBOX']).default('PRODUCTION'),
+    allowAppleSandboxFallback: z.boolean().default(true),
+    products: z.array(productSchema).default([]),
+  })
+  .superRefine((data, ctx) => {
+    const hasGoogle = Boolean(data.packageName || data.serviceAccountJson);
+    const hasApple = Boolean(data.bundleId || data.appleCredentials);
+
+    if (!hasGoogle && !hasApple) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Phải cung cấp ít nhất cấu hình Google (packageName + serviceAccountJson) hoặc Apple (bundleId + appleCredentials)',
+      });
+    }
+    if (Boolean(data.packageName) !== Boolean(data.serviceAccountJson)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cấu hình Google cần đủ cả packageName và serviceAccountJson',
+      });
+    }
+    if (Boolean(data.bundleId) !== Boolean(data.appleCredentials)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cấu hình Apple cần đủ cả bundleId và appleCredentials',
+      });
+    }
+  });
+
+// 1. Thêm dự án mới (hỗ trợ Google, Apple hoặc cả hai)
 router.post('/', async (req, res) => {
   const parsed = createProjectSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Dữ liệu dự án không hợp lệ', details: parsed.error.flatten() });
   }
 
-  const { projectId, name, packageName, serviceAccountJson, products } = parsed.data;
+  const {
+    projectId,
+    name,
+    packageName,
+    serviceAccountJson,
+    bundleId,
+    appleCredentials,
+    appleEnvironment,
+    allowAppleSandboxFallback,
+    products,
+  } = parsed.data;
 
   try {
     // Chặn trùng TRƯỚC khi ghi secret vào Secret Manager / .mock-vault.json
@@ -45,15 +91,28 @@ router.post('/', async (req, res) => {
       return res.status(409).json({ error: 'projectId đã tồn tại' });
     }
 
-    const secretRef = await secretManagerService.createOrUpdateSecret(projectId, serviceAccountJson);
+    let secretRef: string | undefined;
+    if (serviceAccountJson) {
+      secretRef = await secretManagerService.createOrUpdateSecret(projectId, serviceAccountJson);
+    }
+
+    let appleSecretRef: string | undefined;
+    if (appleCredentials) {
+      appleSecretRef = await secretManagerService.createOrUpdateAppleSecret(projectId, appleCredentials);
+    }
+
     const { rawApiKey, apiKeyHash } = generateApiKey();
 
     await ProjectModel.create({
       projectId,
       name,
       packageName,
-      apiKeyHash,
       secretRef,
+      bundleId,
+      appleSecretRef,
+      appleEnvironment,
+      allowAppleSandboxFallback,
+      apiKeyHash,
       products,
       status: 'ACTIVE',
     });
@@ -61,6 +120,10 @@ router.post('/', async (req, res) => {
     return res.status(201).json({
       projectId,
       apiKey: rawApiKey,
+      platforms: {
+        google: Boolean(secretRef),
+        apple: Boolean(appleSecretRef),
+      },
       message: 'Tạo dự án thành công. Hãy lưu lại apiKey vì hệ thống không lưu key gốc.',
     });
   } catch (error: any) {
@@ -72,10 +135,21 @@ router.post('/', async (req, res) => {
   }
 });
 
-// 2. Sửa cấu hình / Đổi Google Key / Xoay API Key
+// 2. Sửa cấu hình / Thêm hoặc đổi Key Google & Apple / Xoay API Key
 router.put('/:projectId', async (req, res) => {
   const { projectId } = req.params;
-  const { name, packageName, products, serviceAccountJson, rotateApiKey, status } = req.body;
+  const {
+    name,
+    packageName,
+    serviceAccountJson,
+    bundleId,
+    appleCredentials,
+    appleEnvironment,
+    allowAppleSandboxFallback,
+    products,
+    rotateApiKey,
+    status,
+  } = req.body;
 
   try {
     const project = await ProjectModel.findOne({ projectId });
@@ -84,6 +158,11 @@ router.put('/:projectId', async (req, res) => {
     if (serviceAccountJson) {
       const validSa = serviceAccountSchema.parse(serviceAccountJson);
       project.secretRef = await secretManagerService.createOrUpdateSecret(projectId, validSa);
+    }
+
+    if (appleCredentials) {
+      const validApple = appleCredentialsSchema.parse(appleCredentials);
+      project.appleSecretRef = await secretManagerService.createOrUpdateAppleSecret(projectId, validApple);
     }
 
     let newRawApiKey: string | undefined;
@@ -95,6 +174,13 @@ router.put('/:projectId', async (req, res) => {
 
     if (name) project.name = name;
     if (packageName) project.packageName = packageName;
+    if (bundleId) project.bundleId = bundleId;
+    if (appleEnvironment === 'PRODUCTION' || appleEnvironment === 'SANDBOX') {
+      project.appleEnvironment = appleEnvironment;
+    }
+    if (typeof allowAppleSandboxFallback === 'boolean') {
+      project.allowAppleSandboxFallback = allowAppleSandboxFallback;
+    }
     if (products) project.products = z.array(productSchema).parse(products);
     if (status === 'ACTIVE' || status === 'INACTIVE') project.status = status;
 
@@ -110,13 +196,19 @@ router.put('/:projectId', async (req, res) => {
   }
 });
 
-// 3. Khóa dự án & xóa secret
+// 3. Khóa dự án & xóa toàn bộ secret (cả Google và Apple nếu có)
 router.delete('/:projectId', async (req, res) => {
   try {
     const project = await ProjectModel.findOne({ projectId: req.params.projectId });
     if (!project) return res.status(404).json({ error: 'Không tìm thấy dự án' });
 
-    await secretManagerService.deleteSecret(project.secretRef);
+    if (project.secretRef) {
+      await secretManagerService.deleteSecret(project.secretRef);
+    }
+    if (project.appleSecretRef) {
+      await secretManagerService.deleteSecret(project.appleSecretRef);
+    }
+
     project.status = 'INACTIVE';
     await project.save();
 

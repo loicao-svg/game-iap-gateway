@@ -3,15 +3,22 @@ import mongoose, { Schema, Document } from 'mongoose';
 export interface IProductConfig {
   productId: string;
   type: 'PRODUCT' | 'SUBSCRIPTION';
-  isConsumable: boolean; // Server tự quyết định consume hay acknowledge, không tin client
+  isConsumable: boolean;
 }
 
 export interface IProject extends Document {
   projectId: string;
   name: string;
-  packageName: string;
+  // Cấu hình Google Play (tùy chọn nếu game chỉ chạy iOS)
+  packageName?: string;
+  secretRef?: string;
+  // Cấu hình Apple App Store (tùy chọn nếu game chỉ chạy Android)
+  bundleId?: string;
+  appleSecretRef?: string;
+  appleEnvironment: 'PRODUCTION' | 'SANDBOX';
+  allowAppleSandboxFallback: boolean;
+  // Xác thực & danh sách gói chung
   apiKeyHash: string;
-  secretRef: string;
   products: IProductConfig[];
   status: 'ACTIVE' | 'INACTIVE';
   createdAt: Date;
@@ -31,9 +38,17 @@ const ProjectSchema = new Schema<IProject>(
   {
     projectId: { type: String, required: true, unique: true, index: true },
     name: { type: String, required: true },
-    packageName: { type: String, required: true },
+    packageName: { type: String, required: false },
+    secretRef: { type: String, required: false },
+    bundleId: { type: String, required: false },
+    appleSecretRef: { type: String, required: false },
+    appleEnvironment: {
+      type: String,
+      enum: ['PRODUCTION', 'SANDBOX'],
+      default: 'PRODUCTION',
+    },
+    allowAppleSandboxFallback: { type: Boolean, default: true },
     apiKeyHash: { type: String, required: true, unique: true, index: true },
-    secretRef: { type: String, required: true },
     products: { type: [ProductConfigSchema], default: [] },
     status: { type: String, enum: ['ACTIVE', 'INACTIVE'], default: 'ACTIVE' },
   },

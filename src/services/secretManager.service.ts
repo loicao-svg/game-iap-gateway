@@ -8,119 +8,188 @@ export interface GoogleServiceAccountCredentials {
   [key: string]: unknown;
 }
 
+export interface AppleAppStoreCredentials {
+  issuerId: string;
+  keyId: string;
+  privateKey: string; // Nội dung file .p8
+}
+
 export interface ISecretManagerService {
-  createOrUpdateSecret(projectId: string, serviceAccountJson: GoogleServiceAccountCredentials): Promise<string>;
+  createOrUpdateSecret(projectId: string, credentials: GoogleServiceAccountCredentials): Promise<string>;
   getSecret(secretRef: string): Promise<GoogleServiceAccountCredentials>;
+  createOrUpdateAppleSecret(projectId: string, credentials: AppleAppStoreCredentials): Promise<string>;
+  getAppleSecret(secretRef: string): Promise<AppleAppStoreCredentials>;
   deleteSecret(secretRef: string): Promise<void>;
 }
 
-// Chế độ Mock lưu tạm ra file .mock-vault.json để test local
+// 1. Bản giả lập lưu vào .mock-vault.json khi chạy local
 class LocalMockSecretManagerService implements ISecretManagerService {
-  private vaultFile = path.resolve(process.cwd(), '.mock-vault.json');
+  private readonly vaultPath = path.resolve(process.cwd(), '.mock-vault.json');
 
-  private readVault(): Record<string, GoogleServiceAccountCredentials> {
-    if (!fs.existsSync(this.vaultFile)) return {};
-    return JSON.parse(fs.readFileSync(this.vaultFile, 'utf8'));
+  private readVault(): Record<string, unknown> {
+    if (!fs.existsSync(this.vaultPath)) return {};
+    const raw = fs.readFileSync(this.vaultPath, 'utf-8').trim();
+    return raw ? JSON.parse(raw) : {};
   }
 
-  private writeVault(data: Record<string, GoogleServiceAccountCredentials>) {
-    fs.writeFileSync(this.vaultFile, JSON.stringify(data, null, 2), 'utf8');
+  private writeVault(data: Record<string, unknown>): void {
+    fs.writeFileSync(this.vaultPath, JSON.stringify(data, null, 2), 'utf-8');
   }
 
-  async createOrUpdateSecret(
-    projectId: string,
-    serviceAccountJson: GoogleServiceAccountCredentials
-  ): Promise<string> {
-    const vault = this.readVault();
+  async createOrUpdateSecret(projectId: string, credentials: GoogleServiceAccountCredentials): Promise<string> {
     const secretRef = `mock://secrets/iap-sa-${projectId}`;
-    vault[secretRef] = serviceAccountJson;
+    const vault = this.readVault();
+    vault[secretRef] = credentials;
     this.writeVault(vault);
     return secretRef;
   }
 
   async getSecret(secretRef: string): Promise<GoogleServiceAccountCredentials> {
     const vault = this.readVault();
-    const secret = vault[secretRef];
-    if (!secret) throw new Error(`[MockVault] Không tìm thấy secret: ${secretRef}`);
+    const secret = vault[secretRef] as GoogleServiceAccountCredentials | undefined;
+    if (!secret) {
+      throw new Error(`Không tìm thấy Google secret: ${secretRef}`);
+    }
+    return secret;
+  }
+
+  async createOrUpdateAppleSecret(projectId: string, credentials: AppleAppStoreCredentials): Promise<string> {
+    const secretRef = `mock://secrets/iap-apple-${projectId}`;
+    const vault = this.readVault();
+    vault[secretRef] = credentials;
+    this.writeVault(vault);
+    return secretRef;
+  }
+
+  async getAppleSecret(secretRef: string): Promise<AppleAppStoreCredentials> {
+    const vault = this.readVault();
+    const secret = vault[secretRef] as AppleAppStoreCredentials | undefined;
+    if (!secret) {
+      throw new Error(`Không tìm thấy Apple secret: ${secretRef}`);
+    }
     return secret;
   }
 
   async deleteSecret(secretRef: string): Promise<void> {
     const vault = this.readVault();
-    delete vault[secretRef];
-    this.writeVault(vault);
+    if (secretRef in vault) {
+      delete vault[secretRef];
+      this.writeVault(vault);
+    }
   }
 }
 
-// Chế độ thật nối Google Cloud Secret Manager
+// 2. Bản chạy thật trên Google Cloud Secret Manager
 class GcpSecretManagerService implements ISecretManagerService {
-  private client = new SecretManagerServiceClient();
+  private client: SecretManagerServiceClient | null = null;
 
-  private getGcpProjectId(): string {
-    const id = process.env.GCP_PROJECT_ID;
-    if (!id) throw new Error('Thiếu biến môi trường GCP_PROJECT_ID');
-    return id;
+  private getClient(): SecretManagerServiceClient {
+    if (!this.client) {
+      this.client = new SecretManagerServiceClient();
+    }
+    return this.client;
   }
 
-  async createOrUpdateSecret(
-    projectId: string,
-    serviceAccountJson: GoogleServiceAccountCredentials
-  ): Promise<string> {
-    const secretId = `iap-sa-${projectId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-    const parent = `projects/${this.getGcpProjectId()}`;
+  private getGcpProjectId(): string {
+    const gcpProjectId = process.env.GCP_PROJECT_ID;
+    if (!gcpProjectId) {
+      throw new Error('Thiếu biến môi trường GCP_PROJECT_ID khi tắt chế độ MOCK_SECRET_MANAGER');
+    }
+    return gcpProjectId;
+  }
+
+  private async upsertJsonSecret(secretId: string, payload: unknown): Promise<string> {
+    const client = this.getClient();
+    const gcpProjectId = this.getGcpProjectId();
+    const parent = `projects/${gcpProjectId}`;
     const secretName = `${parent}/secrets/${secretId}`;
 
     try {
-      await this.client.getSecret({ name: secretName });
-    } catch {
-      await this.client.createSecret({
+      await client.createSecret({
         parent,
         secretId,
         secret: { replication: { automatic: {} } },
       });
+    } catch (err: any) {
+      // Mã 6 = ALREADY_EXISTS -> bỏ qua để thêm version mới
+      if (err?.code !== 6) throw err;
     }
 
-    await this.client.addSecretVersion({
+    await client.addSecretVersion({
       parent: secretName,
-      payload: { data: Buffer.from(JSON.stringify(serviceAccountJson), 'utf8') },
+      payload: { data: Buffer.from(JSON.stringify(payload), 'utf-8') },
     });
 
     return `${secretName}/versions/latest`;
   }
 
+  private async accessJsonSecret<T>(secretRef: string): Promise<T> {
+    const client = this.getClient();
+    const [version] = await client.accessSecretVersion({ name: secretRef });
+    const raw = version.payload?.data?.toString('utf-8');
+    if (!raw) {
+      throw new Error(`Secret rỗng tại ${secretRef}`);
+    }
+    return JSON.parse(raw) as T;
+  }
+
+  async createOrUpdateSecret(projectId: string, credentials: GoogleServiceAccountCredentials): Promise<string> {
+    return this.upsertJsonSecret(`iap-sa-${projectId}`, credentials);
+  }
+
   async getSecret(secretRef: string): Promise<GoogleServiceAccountCredentials> {
-    const [version] = await this.client.accessSecretVersion({ name: secretRef });
-    const rawPayload = version.payload?.data?.toString();
-    if (!rawPayload) throw new Error(`Không đọc được secret từ ${secretRef}`);
-    return JSON.parse(rawPayload) as GoogleServiceAccountCredentials;
+    return this.accessJsonSecret<GoogleServiceAccountCredentials>(secretRef);
+  }
+
+  async createOrUpdateAppleSecret(projectId: string, credentials: AppleAppStoreCredentials): Promise<string> {
+    return this.upsertJsonSecret(`iap-apple-${projectId}`, credentials);
+  }
+
+  async getAppleSecret(secretRef: string): Promise<AppleAppStoreCredentials> {
+    return this.accessJsonSecret<AppleAppStoreCredentials>(secretRef);
   }
 
   async deleteSecret(secretRef: string): Promise<void> {
+    const client = this.getClient();
+    // Chuyển projects/.../secrets/<id>/versions/latest -> projects/.../secrets/<id>
     const secretName = secretRef.replace(/\/versions\/[^/]+$/, '');
-    await this.client.deleteSecret({ name: secretName });
+    try {
+      await client.deleteSecret({ name: secretName });
+    } catch (err: any) {
+      // Mã 5 = NOT_FOUND -> coi như đã xóa
+      if (err?.code !== 5) throw err;
+    }
   }
 }
 
-// Tự chọn Mock hay GCP thật dựa vào biến MOCK_SECRET_MANAGER trong .env
+// 3. Facade tự động chuyển đổi giữa Mock và GCP thật
 class SecretManagerFacade implements ISecretManagerService {
-  private mock = new LocalMockSecretManagerService();
-  private gcp?: GcpSecretManagerService;
+  private readonly mockService = new LocalMockSecretManagerService();
+  private readonly gcpService = new GcpSecretManagerService();
 
   private getProvider(): ISecretManagerService {
-    if (process.env.MOCK_SECRET_MANAGER === 'true') {
-      return this.mock;
-    }
-    if (!this.gcp) this.gcp = new GcpSecretManagerService();
-    return this.gcp;
+    return process.env.MOCK_SECRET_MANAGER?.trim() === 'true'
+      ? this.mockService
+      : this.gcpService;
   }
 
-  createOrUpdateSecret(projectId: string, sa: GoogleServiceAccountCredentials) {
-    return this.getProvider().createOrUpdateSecret(projectId, sa);
+  createOrUpdateSecret(projectId: string, credentials: GoogleServiceAccountCredentials): Promise<string> {
+    return this.getProvider().createOrUpdateSecret(projectId, credentials);
   }
-  getSecret(secretRef: string) {
+
+  getSecret(secretRef: string): Promise<GoogleServiceAccountCredentials> {
     return this.getProvider().getSecret(secretRef);
   }
-  deleteSecret(secretRef: string) {
+
+  createOrUpdateAppleSecret(projectId: string, credentials: AppleAppStoreCredentials): Promise<string> {
+    return this.getProvider().createOrUpdateAppleSecret(projectId, credentials);
+  }
+
+  getAppleSecret(secretRef: string): Promise<AppleAppStoreCredentials> {
+    return this.getProvider().getAppleSecret(secretRef);
+  }
+
+  deleteSecret(secretRef: string): Promise<void> {
     return this.getProvider().deleteSecret(secretRef);
   }
 }
